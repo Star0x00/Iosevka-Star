@@ -1,0 +1,104 @@
+name: build-fonts
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IOSEVKA_VERSION: v34.9.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout Iosevka ${{ env.IOSEVKA_VERSION }}
+        uses: actions/checkout@v4
+        with:
+          repository: be5invis/Iosevka
+          ref: ${{ env.IOSEVKA_VERSION }}
+          path: iosevka
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: iosevka/package-lock.json
+
+      - name: Install ttfautohint
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ttfautohint
+
+      - name: npm ci
+        working-directory: iosevka
+        run: npm ci --no-audit --no-fund
+
+      # Every file in plans/ is a standalone build plan; the whole directory is
+      # concatenated into Iosevka's private-build-plans.toml, and every
+      # [buildPlans.<Name>] found there is built as a variant.
+      - name: Collect build plans
+        id: plans
+        working-directory: iosevka
+        run: |
+          set -euo pipefail
+          ls "$GITHUB_WORKSPACE"/plans/*.toml >/dev/null  # fail loudly if plans/ is empty
+          cat "$GITHUB_WORKSPACE"/plans/*.toml > private-build-plans.toml
+          node -e '
+            const fs = require("fs");
+            const toml = require("@iarna/toml");
+            const cfg = toml.parse(fs.readFileSync("private-build-plans.toml", "utf8"));
+            const names = Object.keys(cfg.buildPlans || {});
+            if (names.length === 0) throw new Error("no [buildPlans.*] found in plans/");
+            for (const n of names) {
+              if (!cfg.buildPlans[n].family) throw new Error(`plan ${n} has no family`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `names=${names.join(" ")}\n`);
+            console.log("plans:", names.join(" "));
+          '
+
+      - name: Build variants
+        working-directory: iosevka
+        env:
+          PLANS: ${{ steps.plans.outputs.names }}
+        run: |
+          set -euo pipefail
+          for plan in $PLANS; do
+            echo "::group::ttf::$plan"
+            npm run build -- "ttf::$plan" --jCmd=4 --verbosity=9
+            echo "::endgroup::"
+          done
+
+      - name: List output
+        run: ls -lR iosevka/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iosevka-fonts
+          path: iosevka/dist
+          if-no-files-found: error
+
+      - name: Package release zip
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cd iosevka/dist
+          for dir in */TTF; do
+            plan="$(basename "$(dirname "$dir")")"
+            zip -j "$GITHUB_WORKSPACE/out/$plan-${GITHUB_REF_NAME}.zip" "$dir"/*.ttf
+          done
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.zip
